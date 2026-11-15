@@ -59,7 +59,11 @@ def _profile_channel_overrides(home: Path, platform: Platform):
         authored = merged.get("extra")
         extra = {**extra, **PlatformConfig.from_dict(section).extra,
                  **(authored if isinstance(authored, dict) else {})}
-    return GatewayConfig.from_dict({"platforms": {name: {
+    # Fleet shim: carry the profile-wide allow_human_silence_markers default (gateway.<key> or root).
+    ahsm = (gateway_section.get("allow_human_silence_markers") if isinstance(gateway_section, dict) else None)
+    if ahsm is None:
+        ahsm = raw.get("allow_human_silence_markers", False)
+    return GatewayConfig.from_dict({"allow_human_silence_markers": ahsm, "platforms": {name: {
         "channel_overrides": overrides if isinstance(overrides, dict) else {},
         "allow_silence": extra.get("allow_silence")}}})
 
@@ -268,7 +272,12 @@ class GatewayConfigLoadersMixin:
         try:
             config = self._serving_channel_config(source, unbound_reads_home=True)
             platform_config = (getattr(config, "platforms", None) or {}).get(source.platform)
-            return _effective_allow_silence(platform_config, source)
+            allow = _effective_allow_silence(platform_config, source)
+            if allow is None and getattr(config, "allow_human_silence_markers", False) is True:
+                # Fleet shim: the profile-wide opt-in is the default when no room or platform
+                # sets allow_silence; an explicit false anywhere still wins.
+                return True
+            return allow
         except Exception:
             # No permission means the default reply rule; a lookup failure must not become an error reply.
             logger.warning("Room allow_silence lookup failed for %s; keeping the reply rule",
