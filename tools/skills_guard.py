@@ -32,6 +32,40 @@ TRUSTED_REPOS = {
     "makenotion/skills", "Airtable/skills", "Shopify/Shopify-AI-Toolkit",
 }
 
+
+def _config_trusted_repos() -> set:
+    """Operator-declared trusted skill repos from config (`skills.trusted_repos`).
+
+    Without this, a first-party library can never be installed: an ops skill that
+    legitimately reads `os.environ.get("XAI_API_KEY")` scores `dangerous`, and
+    dangerous+community is an unconditional block that `--force` cannot override.
+    This widens WHO you trust, not WHAT is allowed: a trusted repo still cannot
+    install a `dangerous` skill (see INSTALL_POLICY). `hermes config set` can store
+    a list as a JSON string, so a str value is parsed as JSON first.
+    """
+    try:
+        from hermes_cli.config import cfg_get, load_config
+        raw = cfg_get(load_config(), "skills", "trusted_repos", default=[]) or []
+    except Exception:
+        return set()
+    if isinstance(raw, str):
+        text = raw.strip()
+        if text.startswith("["):
+            try:
+                import json as _json
+                parsed = _json.loads(text)
+                raw = parsed if isinstance(parsed, list) else [text]
+            except ValueError:
+                raw = [text]
+        else:
+            raw = [text]
+    return {str(r).strip() for r in raw if str(r).strip()}
+
+
+def _all_trusted_repos() -> set:
+    """Built-in trusted repos unioned with operator-declared ones."""
+    return TRUSTED_REPOS | _config_trusted_repos()
+
 INSTALL_POLICY = {
     #                  safe      caution    dangerous
     "builtin":       ("allow",  "allow",   "allow"),
@@ -743,6 +777,40 @@ _DOCSTRING_EXEMPT_PATTERN_IDS = frozenset({"python_os_environ"})
 _SEVERITY_ORDER = {"critical": 0, "high": 1, "medium": 2, "low": 3}
 
 
+# Categories whose threat lives in the PROSE itself, so they are never demoted by the markdown
+# code-block rule: a skill's text is fed to the model as instructions, so injection/obfuscation
+# prose IS the payload, and upstream's persistence `_prose_modify_re` family is purpose-built
+# to catch imperative prose.
+_PROSE_IS_THE_PAYLOAD = {"injection", "obfuscation", "persistence"}
+# `critical` is never demoted: those patterns already encode an ACTION (shell writes, curl|sh).
+_DEMOTED_SEVERITY = {"high": "medium", "medium": "low", "low": "low"}
+# Pattern ids whose prose severity upstream already decides, so the generic demotion defers:
+# `inline_shell_exec` is skill DSL the runtime EXPANDS; credential-directory mentions are judged by
+# _demote_inert_path_reference; the skill-only credential rules are upstream's own skill policy.
+_NEVER_PROSE_DEMOTED = frozenset({"inline_shell_exec"})
+
+
+def _markdown_code_line_numbers(lines: list) -> set:
+    """1-based line numbers inside fenced (``` / ~~~) or four-space-indented code blocks of a
+    markdown document. Prose that merely NAMES a sensitive path is documentation, not an action;
+    inline single-backtick spans stay prose (that is how docs quote a command they warn against)."""
+    code_lines: set = set()
+    fence = None
+    for idx, line in enumerate(lines, start=1):
+        stripped = line.lstrip()
+        if fence is None:
+            if stripped.startswith("```") or stripped.startswith("~~~"):
+                fence = stripped[:3]
+                code_lines.add(idx)
+            elif line.startswith("    ") and line.strip():
+                code_lines.add(idx)
+            continue
+        code_lines.add(idx)
+        if stripped.startswith(fence):
+            fence = None
+    return code_lines
+
+
 def _line_at(prefix: str) -> int:
     """1-indexed line a finding at the end of *prefix* sits on, breaking on CRLF, LF and lone CR as _scan_text does."""
     return prefix.replace('\r\n', '\n').replace('\r', '\n').count('\n') + 1
@@ -794,6 +862,8 @@ def _scan_text(text: str, rel_path: str, suffix: str, skill: bool) -> list[Findi
     patterns = _COMPILED_THREAT_PATTERNS + (SKILL_ONLY_PATTERNS if skill else [])
     views = code_views(lines) if suffix == ".py" and (skill or docstring_lines) else None
     forget_lines = mask_negated_forget("\n".join(lines)).split("\n")  # a negator may sit on the line above
+    code_lines = _markdown_code_line_numbers(lines) if suffix in {".md", ".markdown"} else None
+    skill_only_ids = {entry[1] for entry in SKILL_ONLY_PATTERNS}
     for pattern, pid, severity, category, description in patterns:
         for i, line in enumerate(lines, start=1):
             if pid == "forget_rules":
@@ -812,6 +882,11 @@ def _scan_text(text: str, rel_path: str, suffix: str, skill: bool) -> list[Findi
                 text = line.strip()
                 line_severity, line_description = _demote_inert_path_reference(
                     pid, severity, description, line, lines[owners[i - 1]], suffix)
+                if (line_severity == severity and code_lines is not None and i not in code_lines
+                        and category not in _PROSE_IS_THE_PAYLOAD and pid not in _NEVER_PROSE_DEMOTED
+                        and pid not in _PATH_REFERENCE_PATTERN_IDS and pid not in skill_only_ids):
+                    line_severity = _DEMOTED_SEVERITY.get(severity, severity)
+                    line_description = f"{description} (in prose, not a code block)"
                 findings.append(Finding(pid, line_severity, category, rel_path, i,
                                         text if len(text) <= 120 else text[:117] + "...", line_description))
     if skill:
@@ -1069,7 +1144,7 @@ def _resolve_trust_level(source: str) -> str:
         return "agent-created"
     if src == "official":
         return "builtin"
-    return "trusted" if any(src == t or src.startswith(f"{t}/") for t in TRUSTED_REPOS) else "community"
+    return "trusted" if any(src == t or src.startswith(f"{t}/") for t in _all_trusted_repos()) else "community"
 
 
 def _determine_verdict(findings: list[Finding]) -> str:
